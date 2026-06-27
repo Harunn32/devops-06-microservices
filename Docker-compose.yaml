@@ -1,0 +1,226 @@
+services:
+  # ==========================================
+  # DALGA 1: TEMEL ALTYAPI BİLEŞENLERİ
+  # ==========================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: project-postgres
+    ports:
+      - "9999:5432"
+    environment:
+      POSTGRES_USER: devuser
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: microservices_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U devuser -d microservices_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: project-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.0
+    container_name: project-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.0
+    container_name: project-kafka
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server kafka:9092 --list"]
+      interval: 15s     # Kontrol aralığını uzattık
+      timeout: 10s
+      retries: 10       # Deneme sayısını artırdık ki hemen havlu atmasın
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:22.0
+    container_name: project-keycloak
+    command: start-dev
+    ports:
+      - "8180:8080"
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  zipkin:
+    image: openzipkin/zipkin
+    container_name: project-zipkin
+    ports:
+      - "9411:9411"
+
+  # ==========================================
+  # DALGA 2: PLATFORM SERVİSLERİ (EUREKA & CONFIG)
+  # ==========================================
+  eureka-server:
+    build:
+      context: .
+      dockerfile: DashboardEurekaServer/Dockerfile
+    container_name: DashboardEurekaServer
+    ports:
+      - "8761:8761"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8761/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  config-server:
+    build:
+      context: .
+      dockerfile: ConfigServerLocal/Dockerfile
+    container_name: ConfigServerLocal
+    ports:
+      - "8888:8888"
+    depends_on:
+      eureka-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8888/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================
+  # DALGA 3: DOMAIN MİKROSERVİSLERİ
+  # ==========================================
+  account-service:
+    build:
+      context: .
+      dockerfile: AccountService/Dockerfile
+    container_name: AccountService
+    ports:
+      - "9591:9591"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_CLOUD_CONFIG_URI=http://config-server:8888
+      - SPRING_EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://eureka-server:8761/eureka/
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9591/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ledger-service:
+    build:
+      context: .
+      dockerfile: LedgerService/Dockerfile
+    container_name: LedgerService
+    ports:
+      - "9592:9592"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_CLOUD_CONFIG_URI=http://config-server:8888
+      - SPRING_EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://eureka-server:8761/eureka/
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9592/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  fraud-service:
+    build:
+      context: .
+      dockerfile: FraudService/Dockerfile
+    container_name: FraudService
+    ports:
+      - "9593:9593"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_CLOUD_CONFIG_URI=http://config-server:8888
+    depends_on:
+      kafka:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9593/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: NotificationService/Dockerfile
+    container_name: NotificationService
+    ports:
+      - "9594:9594"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_CLOUD_CONFIG_URI=http://config-server:8888
+    depends_on:
+      kafka:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9594/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================
+  # DALGA 4: GİRİŞ KAPISI (API GATEWAY)
+  # ==========================================
+  api-gateway:
+    build:
+      context: .
+      dockerfile: ApiGatewayService/Dockerfile
+    container_name: ApiGatewayService
+    ports:
+      - "80:80"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_CLOUD_CONFIG_URI=http://config-server:8888
+      - SPRING_EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://eureka-server:8761/eureka/
+    depends_on:
+      account-service:
+        condition: service_healthy
+      ledger-service:
+        condition: service_healthy
+      fraud-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
